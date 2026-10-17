@@ -25,6 +25,14 @@ Server env vars (all optional, see `cmd/server/main.go`): `DB_PATH`, `WAL_PATH`,
 
 CI (`.github/workflows/ci-go.yml`) runs `go build ./...` + `go test ./...` and `golangci-lint` as separate parallel jobs against PRs targeting `main`/`stage`.
 
+## Documentation style
+
+When writing or editing docs (README, `docs/`, ADRs):
+
+- Be concise. Don't write in a roundabout way.
+- Don't use obscure or confusing words, even ones that sound precise but are unclear on a second read.
+- Avoid unnecessary parentheses. If a parenthetical is more than a short example or reference, write it as its own sentence instead.
+
 ## Architecture
 
 This is a DBMS built from scratch in Go, structured as a **pipeline of components with boundary interfaces** (deliberately not Clean Architecture/DDD — see `docs/architecture.md` for the reasoning). Each component owns a stage of SQL processing; components talk through interfaces defined by the *consumer*, not the producer:
