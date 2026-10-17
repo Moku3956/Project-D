@@ -23,7 +23,6 @@ Existing books about databases are extremely dense: they assume a lot of advance
 
 - **DDL**: `CREATE TABLE`, `DROP TABLE`
 - **DML**: `SELECT`, `INSERT`, `UPDATE`, `DELETE`
-- **Transactions**: `BEGIN`, `COMMIT`, `ROLLBACK`
 - **Data types**: `INT`, `VARCHAR(n)`, `BOOLEAN`, `NULL`
 - **Constraints**: `PRIMARY KEY`, `NOT NULL`
 - **Clauses**: `WHERE`, `INNER JOIN`, `ORDER BY`, `LIMIT`
@@ -51,7 +50,7 @@ SQL text
   → Storage : B+Tree / WAL / Buffer Pool
 ```
 
-External Go programs like `sql-monster` don't directly import internal packages such as `executor`/`planner`/`txn` — they use MokuDB only through the `client` package.
+External Go programs don't directly import internal packages such as `executor`/`planner`/`txn` — they use MokuDB only through the `client` package.
 
 ```go
 db, err := client.Open(dir)
@@ -62,14 +61,16 @@ result, err := tx.Exec(sql)
 err = tx.Commit()             // or tx.Rollback()
 ```
 
+Note: `BEGIN`/`COMMIT`/`ROLLBACK` typed as SQL text (e.g. `db.Exec("BEGIN")`) are parsed but are currently no-ops — there's no session state across separate `Exec` calls to support them. Explicit, multi-statement transactions are only available through the `client.Tx` API shown above (`db.Begin()` / `tx.Commit()` / `tx.Rollback()`).
+
 ---
 
 ## Repository Structure
 
-The repo is centered on MokuDB itself (the packages at the repository root), alongside two applications that use it.
+The repo is centered on MokuDB itself (the packages at the repository root), alongside an application that uses it.
 
 - **MokuDB core** (the packages at the repository root) — handles SQL execution and data persistence. Can be used from Go programs via the `client` package
-- **`db-internal-app/`** — a learning site that uses MokuDB as its backend and visualizes SQL execution internals (lexing through storage writes) in real time in the browser (in design)
+- **`db-internal-app/`** — a learning site that uses MokuDB as its backend and visualizes SQL execution internals (lexing through storage writes) in real time in the browser. Deployed to AWS (staging/production) with CI/CD
 
 
 ### Directory Layout
@@ -85,7 +86,9 @@ The repo is centered on MokuDB itself (the packages at the repository root), alo
 ├── client/          # Public API for external programs
 ├── api/             # HTTP handlers (POST /query, GET /health)
 ├── cmd/server/      # HTTP server entry point
-├── db-internal-app/ # MokuDB internals visualization app (in design)
+├── db-internal-app/ # MokuDB internals visualization app (deployed)
+├── docs/            # Design docs (architecture, storage, deployment, AWS diagrams)
+├── terraform/       # Infrastructure as code for staging/production AWS environments
 ```
 
 ---
