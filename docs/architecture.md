@@ -1,12 +1,12 @@
-# アーキテクチャ設計
+# アーキテクチャ
 
-## アーキテクチャ方針
+## 概要
 
-**コンポーネント分割 ＋ 境界インターフェース**を採用する。Clean Architecture・DDDは採用しない。
+MokuDBは、SQLがパースされてからディスクに書き込まれるまでの全工程を可視化するために、スクラッチで実装しているDBMSである。DBMSの構造はパイプラインそのものなので、Clean Architecture・DDDのような層分割ではなく、**処理の役割（コンポーネント）で分割し、コンポーネント間をインターフェースで結合する**方針を採用している（ヘキサゴナルアーキテクチャと同じ考え方）。
 
-DBMSの構造はパイプラインそのものであり、層で切るより処理の役割（コンポーネント）で切るほうが実態に合っている。コンポーネント間の結合はインターフェースで制御する（ヘキサゴナルアーキテクチャと同じ考え方）。
+---
 
-### パイプライン
+## データフロー
 
 ```
 SQL文字列 → sql/（lex → parse → plan）→ executor/ → storage/
@@ -14,89 +14,104 @@ SQL文字列 → sql/（lex → parse → plan）→ executor/ → storage/
                                  catalog/
 ```
 
-### 境界インターフェース
+依存関係を境界の種類(直接依存かインターフェース越しの依存)まで含めて図示すると以下のようになる。
 
-| 境界 | インターフェース定義 | 実装 |
-|------|---------------------|------|
-| executor ↔ storage | `executor/`内で定義 | `storage/` |
-| sql/planner ↔ catalog | `sql/planner/`内で定義 | `catalog/` |
+```mermaid
+flowchart LR
+    SQL[SQL文字列]
+
+    subgraph interp[SQL解釈]
+        direction LR
+        Lexer[sql/lexer]
+        Parser[sql/parser]
+        Planner[sql/planner]
+        Lexer --> Parser --> Planner
+    end
+
+    Executor[executor]
+    Txn[txn]
+    Infra[infrastructure]
+    Storage[storage]
+    Catalog[catalog]
+
+    SQL --> Lexer
+    Planner -.->|catalogReader| Catalog
+    Planner --> Executor
+    Executor --> Txn
+    Executor -.->|TableRepository| Infra
+    Infra --> Storage
+```
+
+- 実線（`→`）: 直接依存。
+- 点線（`-.->`）: インターフェース越しの依存。
 
 ---
 
-## ディレクトリ構造
+## コードマップ
 
-```
-project-d/
-├── cmd/
-│   ├── dbms/      # DBMSをCLIとして使うエントリポイント
-│   └── server/    # Webアプリケーションサーバーのエントリポイント（認証・API・DBMS）
-│
-├── types/         # 共有型（Value / Row / Column / Schema）
-│
-├── catalog/       # スキーマ管理（catalog.json の読み書き）
-│
-├── sql/           # SQLパイプライン
-│   ├── lexer/     # 字句解析
-│   ├── parser/    # 構文解析・AST生成
-│   ├── ast/       # ASTの型定義
-│   └── planner/   # AST → プランツリー
-│
-├── executor/      # プランツリーを実行する（リポジトリIF定義も含む）
-│
-├── txn/           # トランザクション管理（TxnID・ロック・WAL連携）
-│
-├── storage/       # ストレージエンジン（このプロジェクトのコア）
-│   ├── page/      # ページフォーマット・読み書き
-│   ├── btree/     # B+Tree実装
-│   ├── buffer/    # バッファプール（LRU）
-│   └── wal/       # Write-Ahead Log
-│
-├── api/           # HTTPハンドラ（ReactからのAPIリクエストを受け取る）
-│
-└── frontend/      # フロントエンド
-    ├── src/
-    └── public/
-```
+リポジトリルートのパッケージがMokuDB本体（コア）で、`db-internal-app/`がそれを使うアプリケーション。
 
----
+### MokuDB コア
 
-## 各コンポーネントの役割
+| ディレクトリ | 役割 |
+|---|---|
+| `types/` | 全コンポーネントが共有する型のみを置く（`Value` / `Row` / `Column` / `Schema`）。ロジックは持たない |
+| `catalog/` | テーブルのスキーマ管理。起動時に`catalog.json`をメモリへ読み込み、DDL実行時にファイルへ書き戻す |
+| `sql/lexer/` | 字句解析（SQL文字列 → トークン列） |
+| `sql/parser/` | 構文解析（トークン列 → AST）。構文エラーはここで検出する |
+| `sql/ast/` | ASTのノード型定義のみ |
+| `sql/planner/` | AST → プランツリー。`WHERE`がPKの等価条件ならIndexScanを選ぶ、など実行方針の決定もここで行う |
+| `executor/` | プランツリーをVolcano（Iterator）モデルで実行する。`TableRepository`インターフェースの定義もここに置く |
+| `txn/` | トランザクション管理。テーブル単位の`RWMutex`ロックとWAL連携を担う |
+| `storage/page/` | ページフォーマット（スロット配列＋セルデータ）とディスクI/O |
+| `storage/btree/` | B+Tree実装。全テーブルの行を1つのB+Treeファイルに格納する（キーに`tableID`を含む複合キー方式） |
+| `storage/buffer/` | バッファプール（LRU、No-Steal） |
+| `storage/wal/` | Write-Ahead Log（Redoのみ、No-Force） |
+| `infrastructure/` | `executor.TableRepository`をB+Treeで実装する層。executorとstorageを接着する |
+| `client/` | 外部のGoプログラムがMokuDBを使うための公開API。`executor`/`planner`/`txn`などの内部パッケージは公開しない |
+| `api/` | MokuDB単体のHTTPハンドラ（`POST /query`、`GET /health`） |
+| `cmd/server/` | 上記`api/`のエントリポイント |
 
-### types/
-全コンポーネントが共有する型定義のみ置く。ロジックは持たない（Value / Row / Column / Schema）。
+### アプリケーション
 
-### catalog/
-テーブルのスキーマ情報を管理する。起動時に `catalog.json` をメモリに読み込み、DDL実行時にファイルへ書き戻す。
+| ディレクトリ | 役割 |
+|---|---|
+| `db-internal-app/` | MokuDBをバックエンドに、SQL実行の内部動作（lexからstorage書き込みまで）をブラウザでリアルタイムに可視化する学習サイト。AWS上のstaging/production環境にCI/CDでデプロイ済み（`db-internal-app/internal/api/`がHTTPハンドラ、`db-internal-app/internal/dbsession/`がブラウザセッションごとのDBインスタンス管理、`db-internal-app/frontend/`がReactフロントエンド） |
 
-### sql/
-SQL文字列をプランツリーに変換するパイプライン。lexer → parser → AST → planner の順に処理する。
+### その他
 
-### executor/
-プランツリーを受け取りVolvano（Iterator）モデルで実行する。storageへのアクセスはここで定義したインターフェース経由。
-
-### storage/
-このプロジェクトのコアエンジン。B+Tree・WAL・バッファプールを実装する。executor が定義したインターフェースを実装する。
-
-### server/
-Webアプリケーションサーバー。ユーザー認証・セッション管理・APIハンドラを担う。DBMSを直接呼び出すため、プロセス間通信不要。
-
-### server/
-
-DBコアとは独立した層。usecaseを呼び出しながらその各ステップをイベントとして捕捉し、WebSocket経由でフロントエンドに配信する。
-
-```
-フロント → server/api → usecase → infrastructure
-               ↓
-          server/event → server/ws → フロント
-```
+| ディレクトリ | 役割 |
+|---|---|
+| `docs/` | 設計ドキュメント一式（ADRディレクトリ、本ファイル、`storage.md`、`deployment.md`、`spec.md`、AWS構成図） |
+| `terraform/` | staging/production AWS環境のIaC |
 
 ---
 
-## 採用しなかった選択肢
+## 横断的関心事・不変条件
+
+コードを読むだけでは分かりにくい、意図的な制約・設計判断を挙げる。
+
+- **1トランザクション=1HTTPリクエスト**: `executor.Engine.Execute`はSELECT/INSERT/UPDATE/DELETEを1文ごとに`Begin → ロック → 実行 → Commit/Rollback`で自動的に包む。HTTPがステートレスなため、リクエストをまたぐ明示的トランザクションはサポートしていない。
+- **SQL文としての`BEGIN`/`COMMIT`/`ROLLBACK`はno-op**: パース・実行はできるが何もしない。実際に動く明示的・複数文トランザクションは、Goプログラムから`client.DB.Begin()` / `client.Tx.Commit()` / `Rollback()`を呼ぶ経路のみで提供される（SQL文としては打てない）。
+- **No-Steal / No-Force**（`txn/docs/spec.md`、`storage/wal/docs/spec.md`参照）: 未コミットのdirtyページはディスクに書かない（No-Steal、Undoが不要になる）。コミット時にページを強制的にディスクへ書かない（No-Force、クラッシュ後にRedoが必要になる）。
+- **PRIMARY KEYは単一カラムのみ**: 複合主キー（複数カラムの組み合わせ）は未対応（issue #14）。
+- **IndexScanはPKの等価条件に対するSELECTのみ**: JOIN・UPDATE・DELETEはPK条件があっても常に全件スキャンにフォールバックする（既知のギャップ、未修正）。
+- **学習サイトではバッファプールを無効化する**: `db-internal-app`からは全アクセスをそのままディスクI/Oにして、ノードアクセスの可視化を優先する。
+- **ページ削除は空き領域を回収しない**: `DeleteCell`は論理削除のみで、物理的な空き領域はページ再構築まで回収されない（issue #22）。
+
+---
+
+## 設計上の選択（採用しなかった選択肢）
 
 | 項目 | 却下した選択肢 | 理由 |
 |------|--------------|------|
-| アーキテクチャ | Clean Architecture + DDD | DBMSはパイプライン構造でありDDDのドメインモデルが活きる場面がない。コンポーネント分割＋境界インターフェースで十分 |
+| アーキテクチャ | Clean Architecture + DDD | DBMSはパイプライン構造であり、DDDのドメインモデルが活きる場面がない。コンポーネント分割＋境界インターフェースで十分 |
 | 可視化のプロトコル | WebSocket | SQL処理はミリ秒単位で完了するためストリーミング不要。1リクエストで全ステップをまとめて返すREST APIで十分 |
-| 可視化イベントの配置 | sql/やexecutor/に含める | DBコアと可視化を混在させると責務が不明確になるため分離 |
-| ストレージの配置 | infrastructure/ | ストレージエンジン自体がこのプロジェクトのコア製品であるため独立させた |
+| 可視化イベントの配置 | `sql/`や`executor/`に直接埋め込む | DBコアと可視化を混在させると責務が不明確になるため、`db-internal-app/`側に分離 |
+| ストレージの配置 | `infrastructure/`に統合 | ストレージエンジン自体がこのプロジェクトのコア製品であるため、`storage/`として独立させた |
+
+---
+
+## 各コンポーネントのより詳しい設計
+
+`storage/`, `catalog/`, `txn/`, `executor/`, `types/`, `sql/`配下は、それぞれのディレクトリに`docs/spec.md`（`sql/`は`sql/docs/*.md`）を持つ。「なぜその設計にしたか」の詳細はそちらが一次情報源であり、挙動がコードから読み取りにくい・バグに見える場合は、まず対応する`spec.md`を確認する。
