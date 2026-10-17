@@ -31,3 +31,4 @@
 | [0003](0003-visualization-events-separate-from-core.md) | 可視化のイベント捕捉をDBコアから分離する | Accepted |
 | [0004](0004-storage-as-top-level-package.md) | storageをinfrastructureから独立したトップレベルパッケージにする | Accepted |
 | [0005](0005-terraform-import-existing-resources.md) | 既存AWSリソースはrecreateせずterraform importで取り込む | Accepted |
+| [0006](0006-interface-only-when-multiple-implementations-needed.md) | インターフェースは複数実装が必要な境界にのみ定義する | Accepted |

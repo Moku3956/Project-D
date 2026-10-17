@@ -135,10 +135,37 @@ func (r *mockRepo) Delete(table string, pk types.Value, txnID uint64) error {
 
 // ---- ヘルパー ----
 
-// setup はテスト用のカタログ・リポジトリ・Engineを生成する。
-// mockRepoはバッファプールを経由しないが、txn.Managerのコミット時FlushAllが
-// 参照するため実物を用意する。
+// fakeTxn はtxnControllerの軽量モック。ロック競合やWAL/バッファプールとの連携を
+// 一切行わず、常に即座に成功する。ディスクI/Oを避けたい大半のテストで使う。
+// ロックの競合そのものを検証したいテストは、本物のtxn.Managerを使う
+// setupWithRealTxnを使う。
+type fakeTxn struct {
+	nextID uint64
+}
+
+func (f *fakeTxn) Begin() *txn.Txn {
+	f.nextID++
+	return &txn.Txn{ID: f.nextID, State: txn.StateActive}
+}
+
+func (f *fakeTxn) RLock(ctx context.Context, t *txn.Txn, table string) error { return nil }
+func (f *fakeTxn) Lock(ctx context.Context, t *txn.Txn, table string) error  { return nil }
+func (f *fakeTxn) Commit(t *txn.Txn) error                                   { return nil }
+func (f *fakeTxn) Rollback(t *txn.Txn) error                                 { return nil }
+
+// setup はテスト用のカタログ・リポジトリ・Engineを生成する。txnは軽量モックなので
+// ディスクI/Oは発生しない。
 func setup(t *testing.T) (*mockCatalog, *mockRepo, *Engine) {
+	t.Helper()
+	cat := newMockCatalog()
+	repo := newMockRepo()
+	eng := NewEngine(repo, cat, &fakeTxn{})
+	return cat, repo, eng
+}
+
+// setupWithRealTxn はsetupと同じだが、本物のtxn.Manager（ディスクI/O・実際の
+// ロック競合あり）を使う。ロックの競合そのものを検証するテストでのみ使う。
+func setupWithRealTxn(t *testing.T) (*mockCatalog, *mockRepo, *Engine) {
 	t.Helper()
 	cat := newMockCatalog()
 	repo := newMockRepo()
@@ -323,7 +350,7 @@ func TestExecuteDropTable(t *testing.T) {
 // TestExecuteConcurrentUpdateSerializes は、同じテーブルへの書き込みロックを外部で
 // 保持している間、UPDATEがブロックされ、解放後に実行されることを確認する。
 func TestExecuteConcurrentUpdateSerializes(t *testing.T) {
-	cat, _, eng := setup(t)
+	cat, _, eng := setupWithRealTxn(t)
 	run(t, cat, eng, "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(50))")
 	run(t, cat, eng, "INSERT INTO users VALUES (1, 'Alice')")
 

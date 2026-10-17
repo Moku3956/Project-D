@@ -37,7 +37,7 @@ flowchart LR
     SQL --> Lexer
     Planner -.->|catalogReader| Catalog
     Planner --> Executor
-    Executor --> Txn
+    Executor -.->|txnController| Txn
     Executor -.->|TableRepository| Infra
     Infra --> Storage
 ```
@@ -61,7 +61,7 @@ flowchart LR
 | `sql/parser/` | 構文解析（トークン列 → AST）。構文エラーはここで検出する |
 | `sql/ast/` | ASTのノード型定義のみ |
 | `sql/planner/` | AST → プランツリー。`WHERE`がPKの等価条件ならIndexScanを選ぶ、など実行方針の決定もここで行う |
-| `executor/` | プランツリーをVolcano（Iterator）モデルで実行する。`TableRepository`インターフェースの定義もここに置く |
+| `executor/` | プランツリーをVolcano（Iterator）モデルで実行する。`TableRepository`・`txnController`インターフェースの定義もここに置く |
 | `txn/` | トランザクション管理。テーブル単位の`RWMutex`ロックとWAL連携を担う |
 | `storage/page/` | ページフォーマット（スロット配列＋セルデータ）とディスクI/O |
 | `storage/btree/` | B+Tree実装。全テーブルの行を1つのB+Treeファイルに格納する（キーに`tableID`を含む複合キー方式） |

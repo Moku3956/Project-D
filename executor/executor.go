@@ -29,6 +29,17 @@ type catalogReader interface {
 	DropTable(table string) error
 }
 
+// txnController はexecutorが必要とするトランザクション操作。
+// 本物の実装(*txn.Manager)はCommit時にバッファプールのFlushAllを呼ぶため、
+// ディスクI/Oを気にせずExecutorの挙動だけをテストしたい場合はモックに差し替える。
+type txnController interface {
+	Begin() *txn.Txn
+	RLock(ctx context.Context, t *txn.Txn, table string) error
+	Lock(ctx context.Context, t *txn.Txn, table string) error
+	Commit(t *txn.Txn) error
+	Rollback(t *txn.Txn) error
+}
+
 // Executor はVolcanoモデルの反復子。
 type Executor interface {
 	Next() (*types.Row, error)
@@ -47,11 +58,11 @@ type Result struct {
 type Engine struct {
 	repo    TableRepository
 	catalog catalogReader
-	txnMgr  *txn.Manager
+	txnMgr  txnController
 }
 
 // NewEngine はEngineを生成する。
-func NewEngine(repo TableRepository, catalog catalogReader, txnMgr *txn.Manager) *Engine {
+func NewEngine(repo TableRepository, catalog catalogReader, txnMgr txnController) *Engine {
 	return &Engine{repo: repo, catalog: catalog, txnMgr: txnMgr}
 }
 
