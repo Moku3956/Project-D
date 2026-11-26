@@ -6,7 +6,9 @@ MokuDBは、SQLのパースからディスクへの書き込みまでの全工�
 
 ---
 
-## データフロー
+## データの流れ
+
+SQLが実行されるとき、データはこの順に流れる。
 
 ```
 SQL文字列 → sql/（lex → parse → plan）→ executor/ → storage/
@@ -14,18 +16,16 @@ SQL文字列 → sql/（lex → parse → plan）→ executor/ → storage/
                                  catalog/
 ```
 
-依存の種類まで示すと以下になる。
+## 依存関係
+
+データの流れと、コードの依存（どのパッケージがどのパッケージをimportしているか）は方向が違う。例えば`executor`は`sql/planner`をimportしているので、依存の矢印はデータの流れと同じ向きになる。一方`infrastructure`や`catalog`は、`executor`や`sql/planner`を一切importしていない。これらは`executor`・`sql/planner`が自分で定義したインターフェースを実装するだけで、結びつけているのは構築する側の`client`パッケージだけである。
 
 ```mermaid
 flowchart LR
-    SQL[SQL文字列]
-
     subgraph interp[SQL解釈]
-        direction LR
         Lexer[sql/lexer]
         Parser[sql/parser]
         Planner[sql/planner]
-        Lexer --> Parser --> Planner
     end
 
     Executor[executor]
@@ -34,16 +34,15 @@ flowchart LR
     Storage[storage]
     Catalog[catalog]
 
-    SQL --> Lexer
+    Executor --> interp
     Planner -.->|catalogReader| Catalog
-    Planner --> Executor
     Executor -.->|txnController| Txn
     Executor -.->|TableRepository| Infra
     Infra --> Storage
 ```
 
-- 実線（`→`）: 直接依存
-- 点線（`-.->`）: インターフェース越しの依存
+- 実線（`→`）: 具体型への直接依存
+- 点線（`-.->`）: インターフェース越しの依存。矢印の出発側がインターフェースを定義する
 
 ---
 
