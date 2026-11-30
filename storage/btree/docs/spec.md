@@ -54,9 +54,44 @@ The root page ID is obtained from the file header. Starting from the root, inter
 
 If the leaf node has room, the record is inserted directly. If the leaf node is full, the page is split and the parent internal node is updated. If the root itself splits, a new root is created and the root page ID in the file header is updated.
 
+Insert returns `ErrDuplicateKey` if the table already has a row with the same primary key. The B+Tree enforces primary key uniqueness; the layers above it do not check.
+
+### Update
+
+Update replaces the row in place: it deletes the old cell and inserts the new one into the same leaf. If the new cell does not fit, the leaf is split the same way as in Insert.
+
 ### Delete
 
-Removes the target record from the leaf node. Page merging is omitted from the initial implementation for simplicity.
+Removes the target record from the leaf node. Page merging is omitted from the initial implementation for simplicity. Leaves may therefore become empty.
+
+`DeleteCell` only removes the slot. The cell's bytes stay on the page until the page is rebuilt.
+
+---
+
+## Cell size and splitting
+
+### Cell size limit
+
+A leaf cell may be at most `MaxCellSize` bytes, which is half of the page's usable area (4096 - 24 header bytes) minus one 4-byte slot: 2032 bytes. Insert and Update return `ErrCellTooLarge` for a larger row and leave the tree unchanged.
+
+The limit guarantees that a split always fits. A page splits only when its live cells plus the new cell exceed the usable area. Splitting at the byte-balanced position then leaves at most half of that total plus one cell on each side, which fits in one page when every cell is at most half of the usable area.
+
+### Reclaiming deleted bytes before splitting
+
+When a new cell does not fit in a leaf, the leaf is first rebuilt from its live cells. If the live cells and the new cell fit, the cell is inserted without splitting.
+
+Without this, a leaf holding only deleted bytes would split even though it has no live data. That split leaves an empty left page and adds a separator key equal to one already in the parent, so repeated updates of one row keep adding pages.
+
+### Split position
+
+Pages split by bytes, not by cell count. The split position is the one that minimizes the larger side, counting each cell plus its slot.
+
+- Leaf: cells before the position stay on the left page, and the rest move to the right page. The first key of the right page is copied up to the parent.
+- Internal node: the cell at the position moves up to the parent, and the cells after it move to the right page. Both sides keep at least one cell.
+
+### Verification
+
+`storage/btree/quint/btree.qnt` models these rules and checks the B+Tree invariants with Quint. The `current` module models the earlier rules and reproduces the bugs they caused; the `fixed` module models the rules above.
 
 ### Range scan
 

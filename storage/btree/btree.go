@@ -2,12 +2,26 @@ package btree
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/Moku3956/Project-D/storage/buffer"
 	"github.com/Moku3956/Project-D/storage/page"
 	"github.com/Moku3956/Project-D/storage/wal"
 	"github.com/Moku3956/Project-D/types"
+)
+
+// MaxCellSize is the largest leaf cell, in bytes and excluding its slot, that a
+// row may encode to. Keeping every cell (plus its slot) at or below half of a
+// page's usable area guarantees that a byte-balanced split always fits both
+// halves in one page each. See storage/btree/docs/spec.md.
+const MaxCellSize = (page.PageSize-page.HeaderSize)/2 - page.SlotSize
+
+var (
+	// ErrDuplicateKey is returned by Insert when the table already has a row with the same primary key.
+	ErrDuplicateKey = errors.New("duplicate primary key")
+	// ErrCellTooLarge is returned by Insert and Update when the row's cell exceeds MaxCellSize.
+	ErrCellTooLarge = errors.New("row too large")
 )
 
 // BTree provides B+Tree operations. A single instance is shared across all tables.
@@ -59,6 +73,9 @@ func (bt *BTree) Search(tableID uint32, key types.Value, schema *types.Schema) (
 
 // Insert inserts tableID, key, and row. txnID is recorded in the WAL redo log.
 func (bt *BTree) Insert(tableID uint32, key types.Value, row types.Row, schema *types.Schema, txnID uint64) error {
+	if err := checkCellSize(encodeLeafCell(tableID, key, row, schema)); err != nil {
+		return err
+	}
 	rootID := bt.disk.RootPageID()
 	upTableID, upKey, newPageID, err := bt.insertRecursive(rootID, tableID, key, row, schema, txnID)
 	if err != nil {
@@ -75,6 +92,9 @@ func (bt *BTree) Insert(tableID uint32, key types.Value, row types.Row, schema *
 // 同じページに収まる)は1回のページ変更で済み、OpUpdateレコード1件だけがWALに残る。
 // (単純にDelete+Insertを呼ぶと、同じ内容でも常に2件のレコードになってしまう。)
 func (bt *BTree) Update(tableID uint32, key types.Value, newRow types.Row, schema *types.Schema, txnID uint64) error {
+	if err := checkCellSize(encodeLeafCell(tableID, key, newRow, schema)); err != nil {
+		return err
+	}
 	rootID := bt.disk.RootPageID()
 	upTableID, upKey, newPageID, err := bt.updateRecursive(rootID, tableID, key, newRow, schema, txnID)
 	if err != nil {
@@ -243,8 +263,12 @@ func (bt *BTree) findInsertPos(p *page.Page, tableID uint32, key types.Value) in
 // insertIntoLeaf inserts into leaf page p. Unpinning the already-fetched p is
 // the responsibility of this function (or splitLeaf).
 func (bt *BTree) insertIntoLeaf(p *page.Page, tableID uint32, key types.Value, row types.Row, schema *types.Schema, txnID uint64) (uint32, types.Value, uint32, error) {
+	if _, found := bt.searchInLeaf(p, tableID, key); found {
+		bt.releasePage(p)
+		return 0, nil, 0, ErrDuplicateKey
+	}
 	cell := encodeLeafCell(tableID, key, row, schema)
-	if p.InsertCellAt(bt.findInsertPos(p, tableID, key), cell) {
+	if bt.insertLeafCell(p, tableID, key, cell) {
 		if err := bt.finishPage(p, txnID, wal.OpInsert); err != nil {
 			return 0, nil, 0, err
 		}
@@ -344,7 +368,7 @@ func (bt *BTree) updateLeaf(p *page.Page, tableID uint32, key types.Value, newRo
 	p.DeleteCell(idx)
 
 	newCell := encodeLeafCell(tableID, key, newRow, schema)
-	if p.InsertCellAt(bt.findInsertPos(p, tableID, key), newCell) {
+	if bt.insertLeafCell(p, tableID, key, newCell) {
 		if err := bt.finishPage(p, txnID, wal.OpUpdate); err != nil {
 			return 0, nil, 0, err
 		}
@@ -384,13 +408,17 @@ func (bt *BTree) splitLeaf(p *page.Page, tableID uint32, key types.Value, row ty
 	cells = append(cells, newCell)
 	sortCells(cells)
 
-	mid := len(cells) / 2
+	mid := leafSplitPoint(cells)
 	resetPage(p)
-	for _, c := range cells[:mid] {
-		p.AddCell(c)
+	if err := fillPage(p, cells[:mid]); err != nil {
+		bt.releasePage(p)
+		bt.releasePage(rightPage)
+		return 0, nil, 0, err
 	}
-	for _, c := range cells[mid:] {
-		rightPage.AddCell(c)
+	if err := fillPage(rightPage, cells[mid:]); err != nil {
+		bt.releasePage(p)
+		bt.releasePage(rightPage)
+		return 0, nil, 0, err
 	}
 
 	// Re-link as p → rightPage → (p's original next).
@@ -444,18 +472,22 @@ func (bt *BTree) splitInternal(p *page.Page, tableID uint32, key types.Value, ri
 	cells = append(cells, newCell)
 	sortCells(cells)
 
-	mid := len(cells) / 2
+	mid := internalSplitPoint(cells)
 	midTableID, midKey, _ := decodeCompositeKey(cells[mid])
 
 	resetPage(p)
-	for _, c := range cells[:mid] {
-		p.AddCell(c)
+	if err := fillPage(p, cells[:mid]); err != nil {
+		bt.releasePage(p)
+		bt.releasePage(newRight)
+		return 0, nil, 0, err
 	}
 	_, _, midChild := decodeInternalCell(cells[mid])
 	p.SetRightmostChild(midChild)
 
-	for _, c := range cells[mid+1:] {
-		newRight.AddCell(c)
+	if err := fillPage(newRight, cells[mid+1:]); err != nil {
+		bt.releasePage(p)
+		bt.releasePage(newRight)
+		return 0, nil, 0, err
 	}
 	newRight.SetRightmostChild(oldRightmost)
 
@@ -536,4 +568,98 @@ func resetPage(p *page.Page) {
 	}
 	binary.BigEndian.PutUint16(b[13:15], 0)
 	binary.BigEndian.PutUint16(b[15:17], uint16(page.PageSize))
+}
+
+// --- Cell size and split rules ---
+
+// usableBytes is the space a page has for slots and cells.
+const usableBytes = page.PageSize - page.HeaderSize
+
+func checkCellSize(cell []byte) error {
+	if len(cell) > MaxCellSize {
+		return fmt.Errorf("%w: cell is %d bytes, max %d", ErrCellTooLarge, len(cell), MaxCellSize)
+	}
+	return nil
+}
+
+// cellBytes returns the space cells take on a page, counting each cell's slot.
+func cellBytes(cells [][]byte) int {
+	n := 0
+	for _, c := range cells {
+		n += len(c) + page.SlotSize
+	}
+	return n
+}
+
+// copyCells returns copies of p's live cells in slot order.
+func copyCells(p *page.Page) [][]byte {
+	n := int(p.CellCount())
+	cells := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		cells[i] = append([]byte(nil), p.CellAt(i)...)
+	}
+	return cells
+}
+
+// fillPage appends cells to p in order. A split chooses its position so that
+// both halves fit, so a failure here means that guarantee was broken.
+func fillPage(p *page.Page, cells [][]byte) error {
+	for _, c := range cells {
+		if !p.AddCell(c) {
+			return fmt.Errorf("btree: page %d overflowed while filling %d cells (%d bytes)", p.PageID(), len(cells), cellBytes(cells))
+		}
+	}
+	return nil
+}
+
+// insertLeafCell inserts cell into leaf p at its key position. DeleteCell does
+// not reclaim cell bytes, so when the cell does not fit, p is rebuilt from its
+// live cells first. It returns false only when the live cells plus the new cell
+// exceed the page, which is the only case that needs a split.
+func (bt *BTree) insertLeafCell(p *page.Page, tableID uint32, key types.Value, cell []byte) bool {
+	if p.InsertCellAt(bt.findInsertPos(p, tableID, key), cell) {
+		return true
+	}
+	live := copyCells(p)
+	if cellBytes(live)+len(cell)+page.SlotSize > usableBytes {
+		return false
+	}
+	resetPage(p)
+	for _, c := range live {
+		p.AddCell(c)
+	}
+	return p.InsertCellAt(bt.findInsertPos(p, tableID, key), cell)
+}
+
+// bestSplit returns the m in [lo, hi) with the smallest cost(m), preferring the
+// smaller m on ties. It requires lo < hi.
+func bestSplit(lo, hi int, cost func(m int) int) int {
+	best := lo
+	for m := lo + 1; m < hi; m++ {
+		if cost(m) < cost(best) {
+			best = m
+		}
+	}
+	return best
+}
+
+// leafSplitPoint returns mid so that cells[:mid] stay on the left page and
+// cells[mid:] move to the right page, balancing the two sides by bytes.
+func leafSplitPoint(cells [][]byte) int {
+	return bestSplit(0, len(cells), func(m int) int {
+		return max(cellBytes(cells[:m]), cellBytes(cells[m:]))
+	})
+}
+
+// internalSplitPoint returns mid so that cells[:mid] stay on the left page,
+// cells[mid] moves up to the parent, and cells[mid+1:] move to the right page,
+// balancing the two sides by bytes. Both sides keep at least one cell.
+func internalSplitPoint(cells [][]byte) int {
+	n := len(cells)
+	if n < 3 {
+		return n / 2
+	}
+	return bestSplit(1, n-1, func(m int) int {
+		return max(cellBytes(cells[:m]), cellBytes(cells[m+1:]))
+	})
 }
