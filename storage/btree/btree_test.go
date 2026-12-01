@@ -1,6 +1,7 @@
 package btree
 
 import (
+	"errors"
 	"os"
 	"testing"
 
@@ -287,8 +288,8 @@ func TestMultipleTablesIsolated(t *testing.T) {
 
 // ---- Error cases ----
 
-// TestInsertDuplicateKey checks that inserting the same key twice does not error
-// and both rows persist (uniqueness is not enforced yet).
+// TestInsertDuplicateKey checks that inserting the same key twice returns
+// ErrDuplicateKey and leaves the original row unchanged.
 func TestInsertDuplicateKey(t *testing.T) {
 	bt, cleanup := setupBTree(t)
 	defer cleanup()
@@ -300,16 +301,20 @@ func TestInsertDuplicateKey(t *testing.T) {
 	}
 
 	dup := types.Row{Values: []types.Value{types.IntValue{V: 1}, types.StringValue{V: "Bob"}}}
-	if err := bt.Insert(testTableID, types.IntValue{V: 1}, dup, schema, testTxnID); err != nil {
-		t.Fatal(err)
+	err := bt.Insert(testTableID, types.IntValue{V: 1}, dup, schema, testTxnID)
+	if !errors.Is(err, ErrDuplicateKey) {
+		t.Fatalf("duplicate insert error = %v, want ErrDuplicateKey", err)
 	}
 
 	rows, err := bt.Scan(testTableID, schema)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 2 {
-		t.Errorf("count after duplicate insert = %d, want 2", len(rows))
+	if len(rows) != 1 {
+		t.Fatalf("count after duplicate insert = %d, want 1", len(rows))
+	}
+	if name := rows[0].Values[1].(types.StringValue).V; name != "Alice" {
+		t.Errorf("name after duplicate insert = %s, want Alice", name)
 	}
 }
 
