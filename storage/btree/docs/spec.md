@@ -91,7 +91,7 @@ Pages split by bytes, not by cell count. The split position is the one that mini
 
 ### Verification
 
-`storage/btree/quint/btree.qnt` models these rules and checks the B+Tree invariants with Quint. The `current` module models the earlier rules and reproduces the bugs they caused; the `fixed` module models the rules above.
+`storage/btree/quint/btree.qnt` models these rules and checks the B+Tree invariants with Quint. The `small` module uses 120-byte pages so that a few keys are enough to cause splits. The `replay` module uses 4096-byte pages like the implementation and VARCHAR primary keys of 900 characters, so that internal nodes also split with a few keys. It is used to generate traces to compare with the implementation.
 
 ### Range scan
 
