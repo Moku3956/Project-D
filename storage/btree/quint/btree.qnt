@@ -5,15 +5,7 @@
 // storage/btree/btree.go と storage/page/page.go の処理を、ページのバイト数まで含めて写している。
 // スロットのバイト配置は page パッケージの責任なので扱わず、各ページが何バイト使っているかだけを持つ。
 //
-// 設計の切り替えは const で行う。
-//   SPLIT_BY_BYTES   false: セル数で半分に分ける（現在の実装） / true: バイト数で分ける
-//   LIMIT_CELL_SIZE  false: セルの大きさに上限なし（現在の実装） / true: 上限を超えたらエラー
-//   CHECK_DUPLICATE  false: 重複キーを確認しない（現在の実装） / true: 重複したらエラー
-//   COMPACT_BEFORE_SPLIT
-//                    false: 葉に入らなければすぐ分割する（現在の実装）
-//                    true: 論理削除済みのバイトを詰め直して入るなら、分割しない
-//
-// ファイル末尾の `current` が現在の実装、`fixed` が修正後の設計にあたる。
+// small: 小さいページで不変条件を検査する。replay: Go 実装と突き合わせるトレースを作る。
 module btree {
 
   // ---------------------------------------------------------------------------
@@ -23,19 +15,28 @@ module btree {
   const PAGE_SIZE: int
   const TABLE_IDS: Set[int]
   const PKS: Set[int]
-  // 葉セルのうち、キー以外の部分（NULL ビットマップ・オフセット配列・カラムデータ）のバイト数
+  // 葉セルの大きさを決める値（leafCellSize を参照）
   const PAYLOADS: Set[int]
-  const SPLIT_BY_BYTES: bool
-  const LIMIT_CELL_SIZE: bool
-  const CHECK_DUPLICATE: bool
-  const COMPACT_BEFORE_SPLIT: bool
+  // true なら主キーは VARCHAR で、pk ごとの文字数を PK_LEN で決める
+  const VARCHAR_PK: bool
+  const PK_LEN: int -> int
 
   pure val HEADER_SIZE = 24
   pure val SLOT_SIZE = 4
   // 複合キー: tableID(4) + type_tag(1) + INT の pk(8)
   pure val KEY_SIZE = 13
+
+  // VARCHAR の複合キー: tableID(4) + type_tag(1) + 長さ(2) + 文字列(L)
+  pure def keySize(k: Key): int =
+    if (VARCHAR_PK) 7 + PK_LEN.get(k.pk) else KEY_SIZE
+
   // 内部セル: 複合キー + 子ページID(4)
-  pure val INTERNAL_CELL_SIZE = KEY_SIZE + 4
+  pure def internalCellSize(k: Key): int = keySize(k) + 4
+
+  // INT: payload はキー以外のバイト数。
+  // VARCHAR: payload は name 列の文字数 N。行 (id VARCHAR PK, name VARCHAR) のセルは 16 + 2L + N バイト。
+  pure def leafCellSize(k: Key, payload: int): int =
+    if (VARCHAR_PK) 16 + 2 * PK_LEN.get(k.pk) + payload else KEY_SIZE + payload
   pure val USABLE = PAGE_SIZE - HEADER_SIZE
   // セル1つ（スロット込み）の上限。これ以下なら、バイト数で分けた分割後は両側とも必ず1ページに収まる。
   pure val MAX_CELL_WITH_SLOT = USABLE / 2
@@ -61,7 +62,7 @@ module btree {
   // dead は DeleteCell で論理削除されたまま残っているセルのバイト数。分割でページを作り直すまで回収されない。
   type Page = { leaf: bool, cells: List[Cell], right: int, dead: int }
 
-  // dropped は、分割で AddCell が失敗して書き込まれなかったセル。実装ではエラーにならずに消える。
+  // dropped は、分割で AddCell が失敗したセル。実装では fillPage がエラーを返す。
   type Tree = { pages: int -> Page, root: int, nextId: int, dropped: List[Cell] }
 
   // 子の処理結果。split が true なら、key 以上を受け持つ新しい右ページ newId ができた。
@@ -114,7 +115,7 @@ module btree {
   // InsertCellAt が成功する条件: FreeSpace() >= len(cell) + SlotSize
   pure def fits(p: Page, sz: int): bool = USABLE - usedBytes(p) >= sz + SLOT_SIZE
 
-  // 分割後のページに AddCell を順に呼ぶ。入らないセルは戻り値 false が無視され、そのまま消える。
+  // 分割後のページに AddCell を順に呼ぶ（fillPage）。入らないセルは dropped に記録する。
   pure def addAll(p: Page, cs: List[Cell]): Filled =
     cs.foldl({ page: p, dropped: List() }, (acc, c) =>
       if (fits(acc.page, c.size))
@@ -167,14 +168,13 @@ module btree {
   // 葉: 左が [0, mid)、右が [mid, n)。右の先頭キーを親へコピーする。
   pure def leafSplitPoint(cs: List[Cell]): int = {
     val n = cs.length()
-    if (not(SPLIT_BY_BYTES)) n / 2
-    else bestSplit(0, n, m => max2(bytesOf(cs, 0, m), bytesOf(cs, m, n)))
+    bestSplit(0, n, m => max2(bytesOf(cs, 0, m), bytesOf(cs, m, n)))
   }
 
   // 内部ノード: 左が [0, mid)、右が [mid+1, n)。cs[mid] のキーは親へ上がる。
   pure def internalSplitPoint(cs: List[Cell]): int = {
     val n = cs.length()
-    if (not(SPLIT_BY_BYTES) or n < 3) n / 2
+    if (n < 3) n / 2
     else bestSplit(1, n - 1, m => max2(bytesOf(cs, 0, m), bytesOf(cs, m + 1, n)))
   }
 
@@ -234,7 +234,7 @@ module btree {
         tree: { ...t, pages: t.pages.put(pid, { ...p, cells: insertAt(p.cells, upperBound(p, c.key), c) }) },
         up: NO_SPLIT
       }
-    else if (COMPACT_BEFORE_SPLIT and fits(compacted, c.size))
+    else if (fits(compacted, c.size))
       {
         tree: { ...t, pages: t.pages.put(pid, { ...compacted, cells: insertAt(p.cells, upperBound(p, c.key), c) }) },
         up: NO_SPLIT
@@ -253,7 +253,7 @@ module btree {
         if (j < p.cells.length()) { ...p, cells: p.cells.replaceAt(j, { ...p.cells[j], child: up.newId }) }
         else { ...p, right: up.newId }
       // childId は up.key より小さいキーだけを受け持つようになる。
-      val c = { key: up.key, size: INTERNAL_CELL_SIZE, child: childId }
+      val c = { key: up.key, size: internalCellSize(up.key), child: childId }
       val t2 = { ...t, pages: t.pages.put(pid, p2) }
       if (fits(p2, c.size))
         {
@@ -279,7 +279,7 @@ module btree {
       val newId = r.tree.nextId
       val newRoot = {
         leaf: false,
-        cells: List({ key: r.up.key, size: INTERNAL_CELL_SIZE, child: r.tree.root }),
+        cells: List({ key: r.up.key, size: internalCellSize(r.up.key), child: r.tree.root }),
         right: r.up.newId,
         dead: 0
       }
@@ -290,13 +290,13 @@ module btree {
   // BTree の公開操作
   // ---------------------------------------------------------------------------
 
-  pure def tooLarge(sz: int): bool = LIMIT_CELL_SIZE and sz + SLOT_SIZE > MAX_CELL_WITH_SLOT
+  pure def tooLarge(sz: int): bool = sz + SLOT_SIZE > MAX_CELL_WITH_SLOT
 
   pure def implInsert(t: Tree, k: Key, sz: int): Outcome = {
     val path = pathTo(t, k)
     val leafId = path[path.length() - 1]
     if (tooLarge(sz)) { tree: t, status: "tooLarge" }
-    else if (CHECK_DUPLICATE and searchInPage(t.pages.get(leafId), k) >= 0) { tree: t, status: "duplicate" }
+    else if (searchInPage(t.pages.get(leafId), k) >= 0) { tree: t, status: "duplicate" }
     else {
       val r = putIntoLeaf(t, leafId, { key: k, size: sz, child: NO_PAGE })
       { tree: growRoot(propagate(path, r)), status: "ok" }
@@ -409,12 +409,12 @@ module btree {
   }
 
   action insertKey(k: Key, payload: int): bool = {
-    val sz = KEY_SIZE + payload
+    val sz = leafCellSize(k, payload)
     apply(implInsert(tree, k, sz), expected.put(k, sz))
   }
 
   action updateKey(k: Key, payload: int): bool = {
-    val sz = KEY_SIZE + payload
+    val sz = leafCellSize(k, payload)
     apply(implUpdate(tree, k, sz), expected.put(k, sz))
   }
 
@@ -589,58 +589,15 @@ module btree {
   val allInvariants: bool = structureInvariants and contentInvariants
 }
 
-// 現在の実装。セル数で半分に分け、セルの大きさの上限も重複キーの確認もない。
-// 使える領域は 96 バイト。小さいセル（payload 5）はスロット込み 22 バイトで、4つまで入る。
-module current {
-  import btree(
-    PAGE_SIZE = 120,
-    TABLE_IDS = Set(1, 2),
-    PKS = Set(1, 2, 3, 4, 5, 6),
-    PAYLOADS = Set(5, 20, 50),
-    SPLIT_BY_BYTES = false,
-    LIMIT_CELL_SIZE = false,
-    CHECK_DUPLICATE = false,
-    COMPACT_BEFORE_SPLIT = false
-  ).*
-
-  // 22 バイトのセルが4つ入った葉に 67 バイトのセルを足すと、セル数で分けた右側が
-  // 22 + 22 + 67 = 111 バイトになり、最後のセルが入らずに消える。
-  run countSplitDropsCellTest =
-    init
-      .then(insertKey({ tid: 1, pk: 1 }, 5))
-      .then(insertKey({ tid: 1, pk: 2 }, 5))
-      .then(insertKey({ tid: 1, pk: 3 }, 5))
-      .then(insertKey({ tid: 1, pk: 4 }, 5))
-      .then(insertKey({ tid: 1, pk: 5 }, 50))
-      .expect(and {
-        lastResult == "ok",
-        dropped.length() == 1,
-        not(D1_contents)
-      })
-
-  // 重複キーの確認がないので、同じキーのセルが2つできる。
-  run duplicateKeyIsStoredTwiceTest =
-    init
-      .then(insertKey({ tid: 1, pk: 1 }, 5))
-      .then(insertKey({ tid: 1, pk: 1 }, 20))
-      .expect(and {
-        lastResult == "ok",
-        not(O3_uniqueKeys)
-      })
-}
-
-// 修正後の設計。バイト数で分け、セルの大きさに上限を設け、重複キーはエラーにする。
-// セル1つの上限はスロット込み 48 バイトなので、payload 50（67 バイト）はエラーになる。
-module fixed {
+// 120 バイトのページ。payload 50 はセルの上限を超える。
+module small {
   import btree(
     PAGE_SIZE = 120,
     TABLE_IDS = Set(1, 2),
     PKS = Set(1, 2, 3, 4, 5, 6),
     PAYLOADS = Set(5, 20, 30, 50),
-    SPLIT_BY_BYTES = true,
-    LIMIT_CELL_SIZE = true,
-    CHECK_DUPLICATE = true,
-    COMPACT_BEFORE_SPLIT = true
+    VARCHAR_PK = false,
+    PK_LEN = Map()
   ).*
 
   // 同じキーを何度 UPDATE しても、論理削除済みのバイトは詰め直されるので、分割は起きない。
@@ -691,4 +648,17 @@ module fixed {
         pages.get(1).cells.length() == 2,
         allInvariants
       })
+}
+
+// 実装と同じ 4096 バイトのページ。900 文字のキーで内部ノードを 4 セルにし、少ないキーで内部ノードを分割させる。
+// 900 文字のキーでは、payload 216 でセルが上限ちょうど、300 で上限超え。
+module replay {
+  import btree(
+    PAGE_SIZE = 4096,
+    TABLE_IDS = Set(1, 2),
+    PKS = Set(1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+    PAYLOADS = Set(0, 100, 216, 300),
+    VARCHAR_PK = true,
+    PK_LEN = Map(1 -> 900, 2 -> 900, 3 -> 900, 4 -> 900, 5 -> 900, 6 -> 900, 7 -> 900, 8 -> 900, 9 -> 900, 10 -> 5)
+  ).*
 }
